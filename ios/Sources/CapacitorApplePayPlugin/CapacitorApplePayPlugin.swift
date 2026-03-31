@@ -5,6 +5,13 @@ import PassKit
 // swiftlint:disable type_body_length
 @objc(CapacitorApplePayPlugin)
 public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
+    private enum AddCardCallDisposition: String {
+        case idle
+        case pending
+        case resolved
+        case rejected
+    }
+
     public let identifier = "CapacitorApplePayPlugin"
     public let jsName = "CapacitorApplePay"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -25,7 +32,12 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
     private var pendingAddCardCall: CAPPluginCall?
     private var pendingAddCardCompletion: ((PKAddPaymentPassRequest) -> Void)?
     private var pendingAddCardCardId: String?
+    private var pendingAddCardSuffix: String?
     private var lastAddCardInitDebugMessage: String?
+    private var addCardController: PKAddPaymentPassViewController?
+    private weak var addCardPresentingViewController: UIViewController?
+    private var strongSelfDuringAddCardFlow: CapacitorApplePayPlugin?
+    private var addCardCallDisposition: AddCardCallDisposition = .idle
 
     private var pendingPaymentCall: CAPPluginCall?
     private var pendingPaymentCompletion: ((PKPaymentAuthorizationResult) -> Void)?
@@ -38,8 +50,150 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         NotificationCenter.default.removeObserver(self)
     }
 
+    private func log(_ message: String, details: [String: Any] = [:]) {
+        if details.isEmpty {
+            NSLog("%@", "[ApplePay][iOS] \(message)")
+            return
+        }
+
+        NSLog("%@", "[ApplePay][iOS] \(message) \(details)")
+    }
+
+    private func savePendingAddCardCall(_ call: CAPPluginCall) {
+        bridge?.saveCall(call)
+        log("saved startAddCard call", details: [
+            "callbackId": call.callbackId ?? "nil"
+        ])
+    }
+
+    private func releasePendingAddCardCall() {
+        guard let call = pendingAddCardCall else {
+            return
+        }
+
+        bridge?.releaseCall(call)
+        log("released startAddCard call", details: [
+            "callbackId": call.callbackId ?? "nil"
+        ])
+    }
+
+    private func addCardErrorDiagnostics(_ error: Error) -> [String: Any] {
+        let nsError = error as NSError
+        var details: [String: Any] = [
+            "errorDomain": nsError.domain,
+            "errorCode": nsError.code,
+            "message": nsError.localizedDescription
+        ]
+
+        let userInfoKeys = nsError.userInfo.keys.map { String(describing: $0) }.sorted()
+        if !userInfoKeys.isEmpty {
+            details["errorUserInfoKeys"] = userInfoKeys
+        }
+
+        if let underlyingError = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            details["underlyingErrorDomain"] = underlyingError.domain
+            details["underlyingErrorCode"] = underlyingError.code
+            details["underlyingErrorMessage"] = underlyingError.localizedDescription
+        }
+
+        if let httpStatus = nsError.userInfo["PKErrorHTTPResponseStatusCodeKey"] as? NSNumber {
+            details["httpStatus"] = httpStatus.intValue
+        }
+
+        return details
+    }
+
+    private func addCardErrorMessage(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.localizedDescription) [domain=\(nsError.domain) code=\(nsError.code)]"
+    }
+
+    private func rejectPendingAddCardCall(_ message: String, error: Error? = nil) {
+        guard let call = pendingAddCardCall else {
+            log("startAddCard rejection skipped: no pending call", details: [
+                "message": message,
+                "callState": addCardCallDisposition.rawValue
+            ])
+            return
+        }
+
+        guard addCardCallDisposition == .pending else {
+            log("startAddCard rejection skipped: call already completed", details: [
+                "message": message,
+                "callState": addCardCallDisposition.rawValue
+            ])
+            return
+        }
+
+        log("rejecting startAddCard", details: [
+            "message": message
+        ])
+        addCardCallDisposition = .rejected
+
+        if let error {
+            let code = "\((error as NSError).domain)#\((error as NSError).code)"
+            call.reject(message, code, error)
+            return
+        }
+
+        call.reject(message)
+    }
+
+    private func resolvePendingAddCardCall(_ payload: JSObject) {
+        guard let call = pendingAddCardCall else {
+            log("startAddCard resolve skipped: no pending call", details: [
+                "callState": addCardCallDisposition.rawValue
+            ])
+            return
+        }
+
+        guard addCardCallDisposition == .pending else {
+            log("startAddCard resolve skipped: call already completed", details: [
+                "callState": addCardCallDisposition.rawValue
+            ])
+            return
+        }
+
+        addCardCallDisposition = .resolved
+        call.resolve(payload)
+    }
+
+    private func topMostViewController(from root: UIViewController?) -> UIViewController? {
+        var current = root
+
+        while let candidate = current {
+            if let navigationController = candidate as? UINavigationController {
+                current = navigationController.visibleViewController ?? navigationController.topViewController ?? navigationController
+                continue
+            }
+
+            if let tabBarController = candidate as? UITabBarController {
+                current = tabBarController.selectedViewController ?? tabBarController
+                continue
+            }
+
+            if let presented = candidate.presentedViewController, !presented.isBeingDismissed {
+                current = presented
+                continue
+            }
+
+            return candidate
+        }
+
+        return nil
+    }
+
+    private func viewControllerName(_ viewController: UIViewController?) -> String {
+        guard let viewController else {
+            return "nil"
+        }
+
+        return String(describing: type(of: viewController))
+    }
+
     override public func load() {
         super.load()
+        log("plugin loaded")
         startPassLibraryObserversIfNeeded()
     }
 
@@ -48,9 +202,6 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         let canAddPaymentPass = PKAddPaymentPassViewController.canAddPaymentPass()
 
         var reasons: [String] = []
-        if !entitlementChecks.inAppPayments {
-            reasons.append("Missing com.apple.developer.in-app-payments entitlement.")
-        }
         if !entitlementChecks.paymentPassProvisioning {
             reasons.append("Missing com.apple.developer.payment-pass-provisioning entitlement.")
         }
@@ -58,7 +209,14 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
             reasons.append("Device does not support adding payment passes or Wallet is unavailable.")
         }
 
-        let canAddCard = entitlementChecks.inAppPayments && entitlementChecks.paymentPassProvisioning && canAddPaymentPass
+        let canAddCard = entitlementChecks.paymentPassProvisioning && canAddPaymentPass
+        log("canAddCard evaluated", details: [
+            "canAddCard": canAddCard,
+            "canAddPaymentPass": canAddPaymentPass,
+            "inAppPayments": entitlementChecks.inAppPayments,
+            "paymentPassProvisioning": entitlementChecks.paymentPassProvisioning,
+            "reasonCount": reasons.count
+        ])
         call.resolve([
             "canAddCard": canAddCard,
             "canAddPaymentPass": canAddPaymentPass,
@@ -82,12 +240,21 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
             canMakePayments = PKPaymentAuthorizationController.canMakePayments(usingNetworks: supportedNetworks)
         }
 
+        log("canMakePayments evaluated", details: [
+            "requestedNetworkCount": supportedNetworksRaw.count,
+            "resolvedNetworkCount": supportedNetworks.count,
+            "canMakePayments": canMakePayments
+        ])
         call.resolve(["canMakePayments": canMakePayments])
     }
 
     @objc func isCardInWallet(_ call: CAPPluginCall) {
         let cardId = call.getString("cardId")
         let cardSuffix = call.getString("cardSuffix")
+        log("isCardInWallet request", details: [
+            "cardId": cardId ?? "nil",
+            "cardSuffix": cardSuffix ?? "nil"
+        ])
 
         let matches = paymentPasses().filter { pass in
             guard cardId != nil || cardSuffix != nil else { return true }
@@ -101,6 +268,9 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         let serializedMatches = matches.map { paymentPassDictionary(from: snapshot(for: $0)) }
+        log("isCardInWallet resolved", details: [
+            "matchCount": matches.count
+        ])
 
         call.resolve([
             "isCardInWallet": !matches.isEmpty,
@@ -109,54 +279,123 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func startAddCard(_ call: CAPPluginCall) {
+        log("startAddCard called", details: [
+            "cardId": call.getString("cardId") ?? "nil",
+            "primaryAccountSuffix": call.getString("primaryAccountSuffix") ?? "nil",
+            "paymentNetwork": call.getString("paymentNetwork") ?? "nil",
+            "hasCardholderName": !(call.getString("cardholderName")?.isEmpty ?? true),
+            "hasLocalizedDescription": !(call.getString("localizedDescription")?.isEmpty ?? true)
+        ])
+
         guard pendingAddCardCall == nil && pendingAddCardCompletion == nil else {
+            log("startAddCard rejected: provisioning already in progress")
             call.reject("Card provisioning is already in progress.")
             return
         }
 
         guard PKAddPaymentPassViewController.canAddPaymentPass() else {
+            log("startAddCard rejected: device cannot add payment pass")
             call.reject("This device cannot add cards to Apple Wallet.")
             return
         }
 
         guard let cardId = call.getString("cardId"), !cardId.isEmpty else {
+            log("startAddCard rejected: missing cardId")
             call.reject("cardId is required.")
             return
         }
 
         let suffix = call.getString("primaryAccountSuffix")?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let suffix, suffix.count >= 4 else {
+            log("startAddCard rejected: invalid primaryAccountSuffix", details: [
+                "suffix": suffix ?? "nil"
+            ])
             call.reject("primaryAccountSuffix is required and must contain at least 4 characters.")
             return
         }
+
+        pendingAddCardCall = call
+        pendingAddCardCardId = cardId
+        pendingAddCardSuffix = suffix
+        addCardCallDisposition = .pending
+        strongSelfDuringAddCardFlow = self
+        savePendingAddCardCall(call)
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
 
             guard let addCardController = self.makeAddCardController(from: call, cardId: cardId) else {
                 let debugMessage = self.lastAddCardInitDebugMessage ?? "unknown"
-                call.reject(
+                self.log("startAddCard failed to create PKAddPaymentPassViewController", details: [
+                    "cardId": cardId,
+                    "suffix": suffix,
+                    "details": debugMessage
+                ])
+                self.rejectPendingAddCardCall(
                     "Unable to initialize PKAddPaymentPassViewController. primaryAccountSuffix=\(suffix). details=\(debugMessage)"
                 )
-                self.resetAddCardState()
+                self.resetAddCardState(reason: "controller-init-failed")
                 return
             }
 
-            self.pendingAddCardCall = call
-            self.pendingAddCardCardId = cardId
+            self.addCardController = addCardController
+            self.log("controller created", details: [
+                "cardId": cardId,
+                "controllerType": String(describing: type(of: addCardController))
+            ])
 
-            guard let viewController = self.bridge?.viewController else {
-                self.pendingAddCardCall?.reject("Unable to access root view controller.")
-                self.resetAddCardState()
+            guard let rootViewController = self.bridge?.viewController else {
+                self.log("startAddCard failed: missing root view controller", details: [
+                    "cardId": cardId
+                ])
+                self.rejectPendingAddCardCall("Unable to access root view controller.")
+                self.resetAddCardState(reason: "missing-root-view-controller")
                 return
             }
 
-            viewController.present(addCardController, animated: true)
+            guard let topViewController = self.topMostViewController(from: rootViewController) else {
+                self.log("startAddCard failed: unable to resolve top-most view controller", details: [
+                    "cardId": cardId,
+                    "rootViewController": self.viewControllerName(rootViewController)
+                ])
+                self.rejectPendingAddCardCall("Unable to resolve top-most view controller for Apple Wallet provisioning.")
+                self.resetAddCardState(reason: "missing-top-view-controller")
+                return
+            }
+
+            self.addCardPresentingViewController = topViewController
+            self.log("top view controller selected", details: [
+                "cardId": cardId,
+                "rootViewController": self.viewControllerName(rootViewController),
+                "topViewController": self.viewControllerName(topViewController)
+            ])
+            self.log("presenting PKAddPaymentPassViewController", details: [
+                "cardId": cardId,
+                "suffix": suffix,
+                "presenter": self.viewControllerName(topViewController)
+            ])
+            topViewController.present(addCardController, animated: true) { [weak self] in
+                guard let self else { return }
+                self.log("present completion fired", details: [
+                    "cardId": cardId,
+                    "presenter": self.viewControllerName(self.addCardPresentingViewController),
+                    "controllerRetained": self.addCardController != nil,
+                    "callState": self.addCardCallDisposition.rawValue
+                ])
+            }
         }
     }
 
     @objc func completeAddCard(_ call: CAPPluginCall) {
+        log("completeAddCard called", details: [
+            "hasPendingCompletion": pendingAddCardCompletion != nil,
+            "activationDataLength": call.getString("activationData")?.count ?? 0,
+            "encryptedPassDataLength": call.getString("encryptedPassData")?.count ?? 0,
+            "ephemeralPublicKeyLength": call.getString("ephemeralPublicKey")?.count ?? 0
+        ])
+
         guard let completion = pendingAddCardCompletion else {
+            log("completeAddCard rejected: no pending completion handler")
             call.reject("No pending add-card request found. Call startAddCard first.")
             return
         }
@@ -166,6 +405,7 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
             let encryptedPassDataBase64 = call.getString("encryptedPassData"),
             let ephemeralPublicKeyBase64 = call.getString("ephemeralPublicKey")
         else {
+            log("completeAddCard rejected: missing required base64 fields")
             call.reject("activationData, encryptedPassData and ephemeralPublicKey are required.")
             return
         }
@@ -175,6 +415,7 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
             let encryptedPassData = Data(base64Encoded: encryptedPassDataBase64, options: .ignoreUnknownCharacters),
             let ephemeralPublicKey = Data(base64Encoded: ephemeralPublicKeyBase64, options: .ignoreUnknownCharacters)
         else {
+            log("completeAddCard rejected: invalid base64 payload")
             call.reject("Add card payload must be base64-encoded.")
             return
         }
@@ -184,6 +425,11 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         request.encryptedPassData = encryptedPassData
         request.ephemeralPublicKey = ephemeralPublicKey
 
+        log("completeAddCard forwarding request to PassKit", details: [
+            "activationDataBytes": activationData.count,
+            "encryptedPassDataBytes": encryptedPassData.count,
+            "ephemeralPublicKeyBytes": ephemeralPublicKey.count
+        ])
         completion(request)
         pendingAddCardCompletion = nil
 
@@ -245,32 +491,46 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func onTokenStatusChanged(_ call: CAPPluginCall) {
         startPassLibraryObserversIfNeeded()
+        log("onTokenStatusChanged observer enabled")
         call.resolve(["listening": true])
     }
 
     @objc func onCardRemoved(_ call: CAPPluginCall) {
         startPassLibraryObserversIfNeeded()
+        log("onCardRemoved observer enabled")
         call.resolve(["listening": true])
     }
 
     @objc func onDeviceChanged(_ call: CAPPluginCall) {
         startPassLibraryObserversIfNeeded()
+        log("onDeviceChanged observer enabled")
         call.resolve(["listening": true])
     }
 
     @objc private func handlePassLibraryDidChange() {
+        log("received PKPassLibraryDidChange notification")
         processPassSnapshotChanges()
     }
 
     @objc private func handleRemotePassesDidChange() {
+        log("received PKPassLibraryRemotePaymentPassesDidChange notification")
         processPassSnapshotChanges(forceDeviceEvent: true)
     }
 
     private func processPassSnapshotChanges(forceDeviceEvent: Bool = false) {
         let previousSnapshot = passSnapshot
         let currentSnapshot = snapshotBySerialNumber()
+        log("processing pass snapshot changes", details: [
+            "previousCount": previousSnapshot.count,
+            "currentCount": currentSnapshot.count,
+            "forceDeviceEvent": forceDeviceEvent
+        ])
 
         for (serialNumber, removedPass) in previousSnapshot where currentSnapshot[serialNumber] == nil {
+            log("pass removed", details: [
+                "serialNumber": serialNumber,
+                "cardSuffix": removedPass.primaryAccountNumberSuffix ?? "nil"
+            ])
             notifyListeners("cardRemoved", data: paymentPassDictionary(from: removedPass))
 
             var event = paymentPassDictionary(from: removedPass)
@@ -280,6 +540,11 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
 
         for (serialNumber, currentPass) in currentSnapshot {
             guard let previousPass = previousSnapshot[serialNumber] else {
+                log("pass added", details: [
+                    "serialNumber": serialNumber,
+                    "cardSuffix": currentPass.primaryAccountNumberSuffix ?? "nil",
+                    "isRemote": currentPass.isRemote
+                ])
                 var event = paymentPassDictionary(from: currentPass)
                 event["status"] = "added"
                 notifyListeners("tokenStatusChanged", data: event)
@@ -287,6 +552,11 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             if previousPass.activationState != currentPass.activationState {
+                log("pass activation state changed", details: [
+                    "serialNumber": serialNumber,
+                    "previousState": previousPass.activationState,
+                    "currentState": currentPass.activationState
+                ])
                 var event = paymentPassDictionary(from: currentPass)
                 event["status"] = "activationChanged"
                 notifyListeners("tokenStatusChanged", data: event)
@@ -297,6 +567,10 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         let currentRemoteCount = currentSnapshot.values.filter { $0.isRemote }.count
 
         if forceDeviceEvent || previousRemoteCount != currentRemoteCount {
+            log("device changed event emitted", details: [
+                "previousRemoteCount": previousRemoteCount,
+                "currentRemoteCount": currentRemoteCount
+            ])
             notifyListeners("deviceChanged", data: ["remotePassCount": currentRemoteCount])
         }
 
@@ -308,6 +582,9 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
 
         passSnapshot = snapshotBySerialNumber()
         isObservingPassLibrary = true
+        log("starting pass library observers", details: [
+            "initialPassCount": passSnapshot.count
+        ])
 
         NotificationCenter.default.addObserver(
             self,
@@ -332,11 +609,16 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         let suffix = call.getString("primaryAccountSuffix")?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let resolvedSuffix = suffix, !resolvedSuffix.isEmpty else {
             lastAddCardInitDebugMessage = "primaryAccountSuffix is missing."
+            log("makeAddCardController failed: missing suffix", details: [
+                "cardId": cardId
+            ])
             return nil
         }
 
         let providedCardholderName = call.getString("cardholderName")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedCardholderName = (providedCardholderName?.isEmpty == false ? providedCardholderName : nil) ?? "Cardholder"
+        let rawCardholderName = (providedCardholderName?.isEmpty == false ? providedCardholderName : nil) ?? "Cardholder"
+        let resolvedCardholderName = rawCardholderName.canBeConverted(to: .ascii) ? rawCardholderName : "Cardholder"
+        let usedAsciiFallbackCardholderName = resolvedCardholderName != rawCardholderName
 
         let localizedDescription = call.getString("localizedDescription")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedLocalizedDescription = (localizedDescription?.isEmpty == false ? localizedDescription : nil) ?? "Card ending \(resolvedSuffix)"
@@ -346,6 +628,9 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
 
         func buildController(cardholderName: String, paymentNetwork: PKPaymentNetwork?) -> PKAddPaymentPassViewController? {
             guard let configuration = PKAddPaymentPassRequestConfiguration(encryptionScheme: .ECC_V2) else {
+                self.log("makeAddCardController failed: unable to create request configuration", details: [
+                    "cardId": cardId
+                ])
                 return nil
             }
 
@@ -362,37 +647,91 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
                 configuration.paymentNetwork = paymentNetwork
             }
 
+            self.log("trying PKAddPaymentPassViewController init", details: [
+                "cardId": cardId,
+                "suffix": resolvedSuffix,
+                "cardholderNameLength": cardholderName.count,
+                "paymentNetwork": paymentNetwork?.rawValue ?? "nil"
+            ])
             return PKAddPaymentPassViewController(requestConfiguration: configuration, delegate: self)
+        }
+
+        // Prefer the most conservative config first. PassKit can reject early with invalidDataError
+        // for values that are technically optional but issuer/device specific in practice.
+        if let controller = buildController(cardholderName: resolvedCardholderName, paymentNetwork: nil) {
+            lastAddCardInitDebugMessage = nil
+            log("makeAddCardController succeeded", details: [
+                "cardId": cardId,
+                "suffix": resolvedSuffix,
+                "usedPaymentNetwork": "nil",
+                "usedFallbackCardholderName": usedAsciiFallbackCardholderName,
+                "usedMinimalConfiguration": true
+            ])
+            return controller
+        }
+
+        if let controller = buildController(cardholderName: rawCardholderName, paymentNetwork: nil) {
+            lastAddCardInitDebugMessage = "ASCII-safe fallback cardholderName was not required."
+            log("makeAddCardController succeeded with raw cardholderName and no paymentNetwork", details: [
+                "cardId": cardId,
+                "cardholderNameLength": rawCardholderName.count
+            ])
+            return controller
         }
 
         if let controller = buildController(cardholderName: resolvedCardholderName, paymentNetwork: parsedPaymentNetwork) {
             if let paymentNetworkRaw, parsedPaymentNetwork == nil {
                 lastAddCardInitDebugMessage = "paymentNetwork '\(paymentNetworkRaw)' is not recognized and was ignored."
             } else {
-                lastAddCardInitDebugMessage = nil
+                lastAddCardInitDebugMessage = "Succeeded only when paymentNetwork was restored."
             }
+            log("makeAddCardController succeeded with paymentNetwork", details: [
+                "cardId": cardId,
+                "suffix": resolvedSuffix,
+                "usedPaymentNetwork": parsedPaymentNetwork?.rawValue ?? "nil",
+                "usedFallbackCardholderName": usedAsciiFallbackCardholderName,
+                "usedMinimalConfiguration": false
+            ])
             return controller
         }
 
         if parsedPaymentNetwork != nil,
-           let controllerWithoutNetwork = buildController(cardholderName: resolvedCardholderName, paymentNetwork: nil) {
-            lastAddCardInitDebugMessage = "Failed with paymentNetwork='\(paymentNetworkRaw ?? "nil")', succeeded without paymentNetwork."
-            return controllerWithoutNetwork
+           let controllerWithRawNameAndNetwork = buildController(cardholderName: rawCardholderName, paymentNetwork: parsedPaymentNetwork) {
+            lastAddCardInitDebugMessage = "Succeeded only with raw cardholderName and paymentNetwork."
+            log("makeAddCardController succeeded with raw cardholderName and paymentNetwork", details: [
+                "cardId": cardId,
+                "requestedPaymentNetwork": paymentNetworkRaw ?? "nil",
+                "cardholderNameLength": rawCardholderName.count
+            ])
+            return controllerWithRawNameAndNetwork
         }
 
-        if resolvedCardholderName != "Cardholder" {
+        if rawCardholderName != "Cardholder" {
             if let controllerWithFallbackName = buildController(cardholderName: "Cardholder", paymentNetwork: nil) {
                 lastAddCardInitDebugMessage = "Failed with provided cardholderName, succeeded with fallback cardholderName and no paymentNetwork."
+                log("makeAddCardController succeeded with fallback cardholderName and no paymentNetwork", details: [
+                    "cardId": cardId
+                ])
                 return controllerWithFallbackName
             }
 
             if let controllerWithFallbackNameAndNetwork = buildController(cardholderName: "Cardholder", paymentNetwork: parsedPaymentNetwork) {
                 lastAddCardInitDebugMessage = "Failed with provided cardholderName, succeeded with fallback cardholderName."
+                log("makeAddCardController succeeded with fallback cardholderName", details: [
+                    "cardId": cardId,
+                    "requestedPaymentNetwork": paymentNetworkRaw ?? "nil"
+                ])
                 return controllerWithFallbackNameAndNetwork
             }
         }
 
         lastAddCardInitDebugMessage = "Controller init failed for all tested configurations. paymentNetwork=\(paymentNetworkRaw ?? "nil"), suffix=\(resolvedSuffix), cardholderNameLength=\(resolvedCardholderName.count)"
+        log("makeAddCardController failed for all configurations", details: [
+            "cardId": cardId,
+            "suffix": resolvedSuffix,
+            "paymentNetwork": paymentNetworkRaw ?? "nil",
+            "cardholderNameLength": resolvedCardholderName.count
+        ])
         return nil
     }
 
@@ -555,14 +894,34 @@ public class CapacitorApplePayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func resetAddCardState() {
+    private func resetAddCardState(reason: String) {
+        log("cleaning up add-card state", details: [
+            "reason": reason,
+            "hadPendingCall": pendingAddCardCall != nil,
+            "hadPendingCompletion": pendingAddCardCompletion != nil,
+            "cardId": pendingAddCardCardId ?? "nil",
+            "suffix": pendingAddCardSuffix ?? "nil",
+            "hadController": addCardController != nil,
+            "presenter": viewControllerName(addCardPresentingViewController),
+            "callState": addCardCallDisposition.rawValue
+        ])
+        releasePendingAddCardCall()
         pendingAddCardCall = nil
         pendingAddCardCompletion = nil
         pendingAddCardCardId = nil
+        pendingAddCardSuffix = nil
         lastAddCardInitDebugMessage = nil
+        addCardController = nil
+        addCardPresentingViewController = nil
+        strongSelfDuringAddCardFlow = nil
+        addCardCallDisposition = .idle
     }
 
     private func resetPaymentState() {
+        log("resetPaymentState", details: [
+            "hadPendingCall": pendingPaymentCall != nil,
+            "hadPendingCompletion": pendingPaymentCompletion != nil
+        ])
         pendingPaymentCall = nil
         pendingPaymentCompletion = nil
         paymentController = nil
@@ -681,18 +1040,36 @@ extension CapacitorApplePayPlugin: PKAddPaymentPassViewControllerDelegate {
         nonceSignature: Data,
         completionHandler handler: @escaping (PKAddPaymentPassRequest) -> Void
     ) {
+        log("generateRequest callback fired", details: [
+            "cardId": pendingAddCardCardId ?? "nil",
+            "certificateCount": certificates.count,
+            "nonceBytes": nonce.count,
+            "nonceSignatureBytes": nonceSignature.count,
+            "controllerRetained": addCardController != nil,
+            "callState": addCardCallDisposition.rawValue
+        ])
         pendingAddCardCompletion = handler
 
         let cardId = pendingAddCardCardId ?? ""
-        let payload: JSObject = [
+        var payload: JSObject = [
             "cardId": cardId,
             "certificates": certificates.map { $0.base64EncodedString() },
             "nonce": nonce.base64EncodedString(),
             "nonceSignature": nonceSignature.base64EncodedString()
         ]
+        if let primaryAccountSuffix = pendingAddCardSuffix {
+            payload["primaryAccountSuffix"] = primaryAccountSuffix
+        }
 
-        pendingAddCardCall?.resolve(payload)
-        pendingAddCardCall = nil
+        log("generateRequest payload sizes", details: [
+            "cardId": cardId,
+            "certificateCount": certificates.count,
+            "firstCertificateLength": certificates.first?.base64EncodedString().count ?? 0,
+            "nonceLength": (payload["nonce"] as? String)?.count ?? 0,
+            "nonceSignatureLength": (payload["nonceSignature"] as? String)?.count ?? 0
+        ])
+
+        resolvePendingAddCardCall(payload)
     }
 
     public func addPaymentPassViewController(
@@ -700,33 +1077,54 @@ extension CapacitorApplePayPlugin: PKAddPaymentPassViewControllerDelegate {
         didFinishAdding pass: PKPaymentPass?,
         error: Error?
     ) {
-        DispatchQueue.main.async {
-            controller.dismiss(animated: true)
-        }
-
-        defer {
-            resetAddCardState()
-            passSnapshot = snapshotBySerialNumber()
-        }
+        log("didFinishAdding called", details: [
+            "hasPass": pass != nil,
+            "hasError": error != nil,
+            "cardId": pendingAddCardCardId ?? "nil",
+            "callState": addCardCallDisposition.rawValue
+        ])
 
         if let error {
-            pendingAddCardCall?.reject(error.localizedDescription, nil, error)
-            notifyListeners("tokenStatusChanged", data: [
-                "status": "addCardFailed",
-                "message": error.localizedDescription
-            ])
-            return
-        }
+            let diagnostics = addCardErrorDiagnostics(error)
+            log("didFinishAdding failed", details: diagnostics)
+            rejectPendingAddCardCall(addCardErrorMessage(error), error: error)
 
-        if let pass {
+            var event: [String: Any] = [
+                "status": "addCardFailed"
+            ]
+            diagnostics.forEach { key, value in
+                event[key] = value
+            }
+            notifyListeners("tokenStatusChanged", data: event)
+        } else if let pass {
+            log("didFinishAdding succeeded", details: [
+                "serialNumber": pass.serialNumber,
+                "cardSuffix": pass.primaryAccountNumberSuffix,
+                "activationState": Self.activationStateString(from: pass.activationState),
+                "isRemote": pass.isRemotePass
+            ])
             var payload = paymentPassDictionary(from: snapshot(for: pass))
             payload["status"] = "added"
             notifyListeners("tokenStatusChanged", data: payload)
-            return
+        } else {
+            log("didFinishAdding cancelled by user")
+            rejectPendingAddCardCall("Card provisioning was cancelled.")
+            notifyListeners("tokenStatusChanged", data: ["status": "cancelled"])
         }
 
-        pendingAddCardCall?.reject("Card provisioning was cancelled.")
-        notifyListeners("tokenStatusChanged", data: ["status": "cancelled"])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+
+            controller.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                self.log("dismiss completion fired", details: [
+                    "cardId": self.pendingAddCardCardId ?? "nil",
+                    "callState": self.addCardCallDisposition.rawValue
+                ])
+                self.passSnapshot = self.snapshotBySerialNumber()
+                self.resetAddCardState(reason: "did-finish-adding")
+            }
+        }
     }
 }
 
@@ -736,6 +1134,10 @@ extension CapacitorApplePayPlugin: PKPaymentAuthorizationControllerDelegate {
         didAuthorizePayment payment: PKPayment,
         handler completion: @escaping (PKPaymentAuthorizationResult) -> Void
     ) {
+        log("paymentAuthorizationController didAuthorizePayment", details: [
+            "transactionIdentifier": payment.token.transactionIdentifier,
+            "paymentMethodType": Self.paymentMethodTypeString(from: payment.token.paymentMethod.type)
+        ])
         pendingPaymentCompletion = completion
 
         let tokenData = payment.token.paymentData.base64EncodedString()
@@ -761,6 +1163,10 @@ extension CapacitorApplePayPlugin: PKPaymentAuthorizationControllerDelegate {
     }
 
     public func paymentAuthorizationControllerDidFinish(_ controller: PKPaymentAuthorizationController) {
+        log("paymentAuthorizationControllerDidFinish", details: [
+            "hadPendingPaymentCall": pendingPaymentCall != nil,
+            "hadPendingPaymentCompletion": pendingPaymentCompletion != nil
+        ])
         controller.dismiss(completion: nil)
 
         if let pendingCall = pendingPaymentCall {
